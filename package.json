@@ -1,0 +1,14 @@
+{
+  "name": "argos-personal-atlas",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Personal Argos Atlas world webcam, live weather, and global telemetry explorer",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "test-sources": "node scripts/test-sources.mjs"
+  }
+}

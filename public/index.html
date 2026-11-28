@@ -1,0 +1,272 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ARGOS PERSONAL ATLAS — Global Live Camera & World Explorer</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600;700&family=Noto+Sans+Thai:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.css" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="map"></div>
+
+  <!-- Top Tactical HUD -->
+  <header class="topbar">
+    <div class="brand">
+      <svg class="brand-logo" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+        <polygon points="16,2 28,9 28,23 16,30 4,23 4,9" stroke="currentColor" stroke-width="2" />
+        <circle cx="16" cy="16" r="5" stroke="currentColor" stroke-width="2" />
+        <circle cx="16" cy="16" r="1.8" fill="currentColor" />
+      </svg>
+      <div>
+        <div class="brand-title">ARGOS PERSONAL ATLAS</div>
+        <div class="brand-sub" data-i18n="brandSub">PERSONAL WORLD EXPLORER</div>
+      </div>
+    </div>
+
+    <span class="online-pill">
+      <span class="pulse-dot"></span>
+      <span id="hudStatusText" data-i18n="systemOnline">ระบบออนไลน์</span>
+      <span>·</span>
+      <span id="hudCamCount">0</span>
+    </span>
+
+    <div class="search-wrap">
+      <span class="search-icon">⌕</span>
+      <input id="searchInput" class="search-input" type="text" autocomplete="off" />
+      <button id="searchClear" class="search-clear" type="button" aria-label="Clear">×</button>
+      <div id="searchDropdown" class="search-dropdown"></div>
+    </div>
+
+    <div class="hud-actions">
+      <button id="btnRandomCam" class="btn btn-primary" type="button">🎲 <span data-i18n="btnRandom">สุ่มพาไปดู</span></button>
+      <button id="btnRandomVideo" class="btn" type="button">🔴 <span data-i18n="btnRandomVideo">สุ่มวิดีโอสด</span></button>
+      <button id="btnMultiWall" class="btn" type="button">🖥️ <span data-i18n="btnMultiWall">จอมอนิเตอร์รวม</span></button>
+      <button id="btnAddCam" class="btn" type="button">➕ <span data-i18n="btnAddCam">เพิ่มกล้อง</span></button>
+      <button id="btnToggleGlobe" class="btn" type="button">🌐 <span id="globeBtnText" data-i18n="btnGlobe3D">ลูกโลก 3D</span></button>
+
+      <div class="lang-switch" role="group" aria-label="Language">
+        <button id="langTh" type="button" class="active">TH</button>
+        <button id="langEn" type="button">EN</button>
+      </div>
+
+      <div id="hudClock" class="hud-clock">--:--:--</div>
+    </div>
+  </header>
+
+  <!-- Pick Coordinate Banner -->
+  <div id="pickBanner" class="pick-banner">
+    <span data-i18n="pickingMapHint">คลิกจุดที่ต้องการบนแผนที่ได้เลย...</span>
+    <button id="btnCancelPick" class="btn" type="button" data-i18n="cancel">ยกเลิก</button>
+  </div>
+
+  <!-- Left Contextual Drawer (Camera Card / Place Inspector) -->
+  <aside id="leftDrawer" class="left-drawer" aria-label="Inspector Drawer">
+    <div class="drawer-header">
+      <div>
+        <h2 id="drawerTitle" class="drawer-title">...</h2>
+        <div id="drawerSubtitle" class="drawer-subtitle"></div>
+      </div>
+      <button id="drawerClose" class="drawer-close" type="button" aria-label="Close">×</button>
+    </div>
+    <div id="drawerBody" class="drawer-body"></div>
+  </aside>
+
+  <!-- Right Floating Layers & Filters Panel -->
+  <section id="rightPanel" class="right-panel" aria-label="Layers and Filters">
+    <div id="rightPanelHead" class="right-panel-head">
+      <span data-i18n="layersTitle">เลเยอร์ & ตัวกรอง</span>
+      <span id="rightPanelChevron">▾</span>
+    </div>
+    <div class="right-panel-body">
+      <div>
+        <div class="filter-section-label" data-i18n="basemapTitle">พื้นหลังแผนที่</div>
+        <div class="chip-row" id="basemapChips">
+          <button class="chip active" data-basemap="dark" data-i18n="basemapDark">Dark Tactical</button>
+          <button class="chip" data-basemap="satellite" data-i18n="basemapSat">ดาวเทียม HD</button>
+          <button class="chip" data-basemap="street" data-i18n="basemapStreet">แผนที่ถนน</button>
+        </div>
+      </div>
+
+      <div>
+        <div class="filter-section-label" data-i18n="feedFilterTitle">ประเภทฟีด</div>
+        <div class="chip-row" id="feedChips">
+          <button class="chip active" data-feed="all" data-i18n="feedAll">ทั้งหมด</button>
+          <button class="chip" data-feed="video" data-i18n="feedVideo">วิดีโอสด</button>
+          <button class="chip" data-feed="snapshot" data-i18n="feedSnapshot">ภาพสดรีเฟรช</button>
+          <button class="chip" data-feed="favorites" data-i18n="feedFavorites">รายการโปรด</button>
+        </div>
+      </div>
+
+      <div>
+        <div class="filter-section-label" data-i18n="regionTitle">ภูมิภาคทั่วโลก</div>
+        <div class="chip-row" id="regionChips">
+          <button class="chip active" data-region="all" data-i18n="regionAll">ทั่วโลก</button>
+          <button class="chip" data-region="thailand" data-i18n="regionThailand">ไทย</button>
+          <button class="chip" data-region="asia" data-i18n="regionAsia">เอเชีย</button>
+          <button class="chip" data-region="europe" data-i18n="regionEurope">ยุโรป</button>
+          <button class="chip" data-region="americas" data-i18n="regionAmericas">อเมริกา</button>
+          <button class="chip" data-region="africa" data-i18n="regionAfrica">แอฟริกา</button>
+          <button class="chip" data-region="oceania" data-i18n="regionOceania">โอเชียเนีย</button>
+        </div>
+      </div>
+
+      <div>
+        <div class="filter-section-label" data-i18n="overlaysTitle">เลเยอร์ข้อมูลสด</div>
+        <div class="nearby-list">
+          <label class="layer-toggle">
+            <span><input id="toggleCameras" type="checkbox" checked /> <span data-i18n="layerCameras">กล้องสาธารณะสด</span></span>
+            <span id="countCameras" class="layer-count">0</span>
+          </label>
+          <label class="layer-toggle">
+            <span><input id="toggleRain" type="checkbox" /> <span data-i18n="layerRain">เรดาร์ฝนสด</span></span>
+            <span id="countRain" class="layer-count">LIVE</span>
+          </label>
+          <label class="layer-toggle">
+            <span><input id="toggleFlights" type="checkbox" /> <span data-i18n="layerFlights">เครื่องบินสด</span></span>
+            <span id="countFlights" class="layer-count">0</span>
+          </label>
+          <label class="layer-toggle">
+            <span><input id="toggleEvents" type="checkbox" /> <span data-i18n="layerEvents">แผ่นดินไหว & ภัยธรรมชาติ</span></span>
+            <span id="countEvents" class="layer-count">0</span>
+          </label>
+          <label class="layer-toggle">
+            <span><input id="toggleExploreClick" type="checkbox" checked /> <span data-i18n="clickExploreToggle">คลิกพื้นที่ว่างเพื่อสำรวจ</span></span>
+            <span class="layer-count">ON</span>
+          </label>
+        </div>
+      </div>
+
+      <div style="font-size:11px;color:var(--text-muted);line-height:1.45;" data-i18n="clickExploreHint">
+        ลองคลิกบนจุดใดก็ได้ในแผนที่เพื่อดูสภาพอากาศ เวลาท้องถิ่น ภาพถ่ายจริง และกล้องที่ใกล้ที่สุด
+      </div>
+    </div>
+  </section>
+
+  <!-- Bottom Telemetry Bar -->
+  <footer class="statusbar">
+    <div>
+      <span id="cursorCoords">LAT 13.7563 · LON 100.5018</span>
+      <span> · </span>
+      <span id="mapZoomLabel">ZOOM 2.2</span>
+      <span> · </span>
+      <span id="projectionLabel">2D MERCATOR</span>
+    </div>
+    <div id="statusMessage" class="statusbar-hint">กำลังเชื่อมต่อฟีดกล้องทั่วโลก...</div>
+  </footer>
+
+  <!-- Multi-Cam Wall Modal -->
+  <div id="multiWallModal" class="modal-backdrop" role="dialog" aria-modal="true">
+    <div class="modal-box">
+      <div class="modal-head">
+        <div>
+          <strong data-i18n="multiWallTitle">จอมอนิเตอร์รวมหลายมุมโลก</strong>
+        </div>
+        <div class="chip-row" id="wallPresets">
+          <button class="chip active" data-preset="highlights" data-i18n="presetHighlights">ไฮไลต์รอบโลก</button>
+          <button class="chip" data-preset="thailand" data-i18n="presetThailand">ไทย & เอเชีย</button>
+          <button class="chip" data-preset="europe" data-i18n="presetEurope">ยุโรป & อาร์กติก</button>
+          <button class="chip" data-preset="favorites" data-i18n="presetFavorites">รายการโปรดของฉัน</button>
+          <button class="chip" data-preset="random4" data-i18n="presetRandom4">สุ่ม 4 มุมโลก</button>
+        </div>
+        <button id="closeMultiWall" class="drawer-close" type="button">×</button>
+      </div>
+      <div id="wallBody" class="modal-body"></div>
+    </div>
+  </div>
+
+  <!-- Add Personal Camera Modal -->
+  <div id="addCamModal" class="modal-backdrop" role="dialog" aria-modal="true">
+    <div class="modal-box narrow">
+      <div class="modal-head">
+        <strong data-i18n="addCamTitle">เพิ่มกล้องส่วนตัวลงแผนที่</strong>
+        <button id="closeAddCam" class="drawer-close" type="button">×</button>
+      </div>
+      <div class="modal-body">
+        <p style="margin-top:0;font-size:12.5px;color:var(--text-muted);" data-i18n="addCamDesc"></p>
+        <form id="addCamForm">
+          <div class="form-field">
+            <label for="customTitle" data-i18n="fieldTitle"></label>
+            <input id="customTitle" required placeholder="e.g. หน้าบ้าน / ชายหาดพัทยา / Tokyo Tower" />
+          </div>
+          <div class="form-grid">
+            <div class="form-field">
+              <label for="customCountry" data-i18n="fieldCountry"></label>
+              <input id="customCountry" value="Thailand" />
+            </div>
+            <div class="form-field">
+              <label for="customType" data-i18n="fieldType"></label>
+              <select id="customType">
+                <option value="hls">HLS Live Stream (.m3u8)</option>
+                <option value="mjpeg">MJPEG Live Stream</option>
+                <option value="mp4">MP4 Live Video</option>
+                <option value="snapshot">Live Snapshot (JPG/PNG)</option>
+              </select>
+            </div>
+          </div>
+          <div class="form-field">
+            <label for="customUrl" data-i18n="fieldUrl"></label>
+            <input id="customUrl" required placeholder="https://.../playlist.m3u8 or https://.../cam.jpg" />
+          </div>
+          <div class="form-grid">
+            <div class="form-field">
+              <label for="customLat" data-i18n="fieldLat"></label>
+              <input id="customLat" type="number" step="any" required value="13.7563" />
+            </div>
+            <div class="form-field">
+              <label for="customLon" data-i18n="fieldLon"></label>
+              <input id="customLon" type="number" step="any" required value="100.5018" />
+            </div>
+          </div>
+          <div style="display:flex;justify-content:space-between;gap:8px;margin-top:8px;flex-wrap:wrap;">
+            <button id="btnPickCoord" class="btn" type="button">📍 <span data-i18n="pickOnMap">จิ้มพิกัดบนแผนที่</span></button>
+            <div style="display:flex;gap:8px;">
+              <button id="cancelAddCam" class="btn" type="button" data-i18n="cancel">ยกเลิก</button>
+              <button class="btn btn-primary" type="submit" data-i18n="saveCam">บันทึกกล้อง</button>
+            </div>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- Embed / Share Modal (inspired by Argos #camara) -->
+  <div id="embedModal" class="modal-backdrop" role="dialog" aria-modal="true">
+    <div class="modal-box narrow">
+      <div class="modal-head">
+        <strong data-i18n="embedTitle">แชร์ / Embed กล้องนี้</strong>
+        <button id="closeEmbedModal" class="drawer-close" type="button">×</button>
+      </div>
+      <div class="modal-body">
+        <p style="margin-top:0;font-size:12.5px;color:var(--text-muted);" data-i18n="embedDesc"></p>
+        <div class="form-field">
+          <label>Direct Link (#camara)</label>
+          <input id="embedDirectUrl" readonly />
+        </div>
+        <div class="form-field">
+          <label>Iframe Embed HTML</label>
+          <textarea id="embedIframeCode" rows="4" readonly style="font-family:var(--font-mono);font-size:11.5px;"></textarea>
+        </div>
+        <div style="display:flex;gap:8px;justify-content:flex-end;">
+          <button id="btnCopyDirect" class="btn" type="button">Copy Link</button>
+          <button id="btnCopyIframe" class="btn btn-primary" type="button">Copy Iframe</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Frameless Single-Cam Embed Stage (?embed=1&cam=...) -->
+  <div id="embedStage" class="embed-stage">
+    <div id="embedTitleBar" class="embed-title-bar"></div>
+    <div id="embedPlayerHost" style="flex:1;display:flex;"></div>
+    <a id="embedOpenFull" class="embed-watermark" href="/">ARGOS PERSONAL ATLAS ↗</a>
+  </div>
+
+  <script src="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.js"></script>
+  <script src="https://unpkg.com/hls.js@1.5.17/dist/hls.min.js"></script>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
