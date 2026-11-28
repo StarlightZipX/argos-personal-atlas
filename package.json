@@ -13,6 +13,6 @@
     "build-catalog": "node scripts/build-verified-catalog.mjs"
   },
   "dependencies": {
-    "@photostructure/tz-lookup": "^1.0.0"
+    "@photostructure/tz-lookup": "^11.8.0"
   }
 }
