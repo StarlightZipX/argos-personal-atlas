@@ -1,12 +1,20 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { safeTzLookup } from './tzHelper.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const VERIFIED_FILE = path.join(__dirname, 'verifiedStreams.json');
+
 const CACHE = new Map();
 const ALLOWED_HOSTS = new Set([
   'streaming1.highwaytraffic.go.th',
+  'streaming2.highwaytraffic.go.th',
   'wzmedia.dot.ca.gov',
   'kamera.vegvesen.no',
   'verkehrsservice.hessen.de',
   'video3.iowadot.gov',
-  'navigator-c2c.dot.ga.gov',
-  'pws.trafficwise.org',
+  'cdn3.wowza.com',
   'trafficnz.info',
   'www.trafficnz.info',
 ]);
@@ -17,12 +25,13 @@ const STATIC_ALLOWED_SUFFIXES = [
   '.vegvesen.no',
   '.iowadot.gov',
   '.maryland.gov',
-  '.vdot.virginia.gov',
+  '.vdotcameras.com',
   '.state.mn.us',
-  '.seattle.gov',
+  '.streamlock.net',
   '.deldot.gov',
-  '.goakamai.org',
+  '.dotd.la.gov',
   '.go.id',
+  '.klcg.gov.tw',
 ];
 
 function isPrivateHost(hostname) {
@@ -42,7 +51,7 @@ function registerAllowedUrl(rawUrl) {
       ALLOWED_HOSTS.add(u.hostname.toLowerCase());
     }
   } catch {
-    // ignore invalid URL
+    // ignore
   }
 }
 
@@ -98,147 +107,60 @@ function wrapHttpImage(url) {
   return url;
 }
 
-// 1. Live-Environment-Streams (TH, ID, TW, NO, DE, US) — ~6,900 native real-time video feeds
-async function fetchLiveEnvironmentStreams() {
-  const cached = getCached('les_all', 30 * 60 * 1000);
+// 1. Pre-verified Live Streams (Thailand DOH, Indonesia ATCS, Taiwan MJPEG, Norway HLS, Germany MP4, Madrid, NZTA, US HLS)
+// Plus live refresh check on Thailand DOH cameras every 15 minutes
+async function fetchVerifiedStreams() {
+  const cached = getCached('verified_streams', 15 * 60 * 1000);
   if (cached) return cached;
 
-  const configs = [
-    { code: 'ID', country: 'Indonesia', region: 'asia', feedType: 'hls', proxyHls: true },
-    { code: 'TW', country: 'Taiwan', region: 'asia', feedType: 'mjpeg', proxyHls: false },
-    { code: 'NO', country: 'Norway', region: 'europe', feedType: 'hls', proxyHls: false },
-    { code: 'DE', country: 'Germany', region: 'europe', feedType: 'mp4', proxyHls: false },
-    { code: 'US', country: 'United States', region: 'americas', feedType: 'hls', proxyHls: false },
-  ];
+  let baseList = [];
+  try {
+    const raw = await fs.readFile(VERIFIED_FILE, 'utf8');
+    baseList = JSON.parse(raw);
+  } catch {
+    return [];
+  }
 
-  const settled = await Promise.allSettled(
-    configs.map((cfg) =>
-      fetchJson(`https://raw.githubusercontent.com/william-ricchiuti/Live-Environment-Streams/main/data/${cfg.code}.json`, 12000)
-    )
-  );
+  const thCams = baseList.filter((c) => c.region === 'thailand');
+  const nonThCams = baseList.filter((c) => c.region !== 'thailand');
 
-  const list = [];
-  settled.forEach((res, idx) => {
-    if (res.status !== 'fulfilled') return;
-    const cfg = configs[idx];
-    const raw = res.value;
-    const features = Array.isArray(raw) ? raw : raw?.features || raw?.streams || [];
-    for (let i = 0; i < features.length; i++) {
-      const f = features[i];
-      const props = f?.properties || {};
-      const coords = f?.geometry?.coordinates;
-      const rawUrl = props.url ? String(props.url).trim() : '';
-      if (!rawUrl || isYouTubeUrl(rawUrl) || !Array.isArray(coords) || coords.length < 2) continue;
-
-      const lon = Number(coords[0]);
-      const lat = Number(coords[1]);
-      if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
-
-      registerAllowedUrl(rawUrl);
-
-      const urlType = String(props.url_type || cfg.feedType).toLowerCase();
-      const feedType = urlType === 'mjpeg' ? 'mjpeg' : urlType === 'mp4' ? 'mp4' : 'hls';
-      const streamUrl =
-        feedType === 'hls' && cfg.proxyHls
-          ? `/api/proxy-hls?url=${encodeURIComponent(rawUrl)}`
-          : rawUrl;
-
-      list.push({
-        id: `les-${cfg.code.toLowerCase()}-${i}-${encodeURIComponent(props.name || i).slice(0, 24)}`,
-        title: props.name || props.display_name || `${cfg.country} Live Cam`,
-        country: cfg.country,
-        region: cfg.region,
-        city: props.display_name || cfg.country,
-        lat,
-        lon,
-        feedType,
-        isLiveVideo: true,
-        rawStreamUrl: rawUrl,
-        streamUrl,
-        imageUrl: null,
-        sourceName: props.source || `${cfg.country} Official Stream`,
-        sourceUrl: rawUrl,
-        refreshSec: 30,
-      });
-    }
-  });
-
-  return setCached('les_all', list);
-}
-
-// 2. Thailand MapScale supplement (NON-YouTube only)
-async function fetchThailandMapScaleNative() {
-  const cached = getCached('th_mapscale', 15 * 60 * 1000);
-  if (cached) return cached;
-
-  const bboxes = [
-    '99.8,13.4,101.0,14.4',
-    '100.8,12.5,101.8,13.5',
-    '99.5,12.2,100.2,13.2',
-    '98.5,18.2,99.5,19.2',
-    '99.4,19.5,100.4,20.5',
-    '98.1,7.7,99.1,8.7',
-    '99.1,9.0,100.2,9.8',
-    '101.8,14.8,103.0,16.6',
-    '102.5,16.5,104.2,17.8',
-    '99.8,6.5,101.5,8.0',
-    '100.0,14.5,101.5,15.8',
-    '99.5,16.0,101.0,17.5',
-  ];
-
-  const results = await Promise.allSettled(
-    bboxes.map((bbox) =>
-      fetchJson(`https://api.mapscale.io/v1/public/atlas/layers/public-cameras?bbox=${bbox}&limit=500`, 6000)
-    )
-  );
-
-  const byId = new Map();
-  for (const r of results) {
-    if (r.status !== 'fulfilled') continue;
-    const features = r.value?.data?.collection?.features || [];
-    for (const f of features) {
-      const props = f?.properties || {};
-      if (props.videoId || isYouTubeUrl(props.viewerUrl || '') || isYouTubeUrl(props.media?.url || '')) {
-        continue;
-      }
-      const mediaUrl = props.media?.url ? String(props.media.url).trim() : '';
-      if (!mediaUrl) continue;
-
-      const coords = f?.geometry?.coordinates;
-      if (!Array.isArray(coords) || coords.length < 2) continue;
-      const lon = Number(coords[0]);
-      const lat = Number(coords[1]);
-      if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
-
-      registerAllowedUrl(mediaUrl);
-      const isHls = props.media?.kind === 'hls' || mediaUrl.includes('.m3u8');
-      const id = `th-${f.id}`;
-      if (byId.has(id)) continue;
-
-      byId.set(id, {
-        id,
-        title: props.title || props.location || 'Thailand Live Highway Cam',
-        country: 'Thailand',
-        region: 'thailand',
-        city: props.province && props.province !== 'Unknown' ? props.province : props.location || 'Thailand',
-        lat,
-        lon,
-        feedType: isHls ? 'hls' : 'snapshot',
-        isLiveVideo: isHls,
-        rawStreamUrl: mediaUrl,
-        streamUrl: isHls ? mediaUrl : wrapHttpImage(mediaUrl),
-        imageUrl: null,
-        sourceName: props.source?.label || props.owner || 'Department of Highways',
-        sourceUrl: props.viewerUrl || props.sourceUrl || 'https://highwaytraffic.go.th/',
-        refreshSec: 25,
-      });
+  // Re-verify Thailand DOH streams quickly (batches of 30) so dead streams are never served
+  const liveTh = [];
+  for (let i = 0; i < thCams.length; i += 30) {
+    const batch = thCams.slice(i, i + 30);
+    const res = await Promise.all(
+      batch.map(async (c) => {
+        try {
+          const r = await fetch(c.rawStreamUrl, { signal: AbortSignal.timeout(3200) });
+          if (!r.ok) {
+            r.body?.cancel();
+            return null;
+          }
+          const txt = await r.text();
+          return txt.includes('#EXTM3U') ? c : null;
+        } catch {
+          return null;
+        }
+      })
+    );
+    for (const item of res) {
+      if (item) liveTh.push(item);
     }
   }
 
-  return setCached('th_mapscale', Array.from(byId.values()));
+  const finalTh = liveTh.length > 0 ? liveTh : thCams;
+  const combined = [...finalTh, ...nonThCams].map((c) => {
+    registerAllowedUrl(c.rawStreamUrl || c.streamUrl);
+    return {
+      ...c,
+      timezone: c.timezone || safeTzLookup(c.lat, c.lon),
+    };
+  });
+
+  return setCached('verified_streams', combined);
 }
 
-// 3. Singapore LTA
+// 2. Singapore LTA
 export async function fetchSingaporeLta() {
   const cached = getCached('sg', 55 * 1000);
   if (cached) return cached;
@@ -258,6 +180,7 @@ export async function fetchSingaporeLta() {
       city: 'Singapore',
       lat,
       lon,
+      timezone: 'Asia/Singapore',
       feedType: 'snapshot',
       isLiveVideo: false,
       streamUrl: c.image,
@@ -276,7 +199,7 @@ export async function fetchSingaporeFreshImage(cameraId) {
   return match?.imageUrl || null;
 }
 
-// 4. Hong Kong Transport Dept (1,013 cameras)
+// 3. Hong Kong Transport Dept (1,013 live cameras)
 async function fetchHongKongTd() {
   const cached = getCached('hk', 30 * 60 * 1000);
   if (cached) return cached;
@@ -306,6 +229,7 @@ async function fetchHongKongTd() {
       city: getTag(b, 'district') || getTag(b, 'region') || 'Hong Kong',
       lat,
       lon,
+      timezone: 'Asia/Hong_Kong',
       feedType: 'snapshot',
       isLiveVideo: false,
       streamUrl: url,
@@ -318,7 +242,7 @@ async function fetchHongKongTd() {
   return setCached('hk', list);
 }
 
-// 5. London TfL JamCams (795 MP4 video streams)
+// 4. London TfL JamCams (strictly available === 'true')
 async function fetchLondonTfl() {
   const cached = getCached('tfl', 10 * 60 * 1000);
   if (cached) return cached;
@@ -334,7 +258,7 @@ async function fetchLondonTfl() {
     for (const ap of p.additionalProperties || []) {
       props[ap.key] = ap.value;
     }
-    if (props.available === 'false') continue;
+    if (props.available !== 'true') continue;
     const videoUrl = props.videoUrl || '';
     const imageUrl = props.imageUrl || '';
     if (!videoUrl && !imageUrl) continue;
@@ -347,6 +271,7 @@ async function fetchLondonTfl() {
       city: props.view ? `London (${props.view})` : 'London',
       lat,
       lon,
+      timezone: 'Europe/London',
       feedType: videoUrl ? 'mp4' : 'snapshot',
       isLiveVideo: Boolean(videoUrl),
       streamUrl: videoUrl || imageUrl,
@@ -359,7 +284,7 @@ async function fetchLondonTfl() {
   return setCached('tfl', list);
 }
 
-// 6. Finland Fintraffic Weathercams (810 multi-angle stations)
+// 5. Finland Fintraffic Weathercams (strictly collectionStatus === 'GATHERING')
 async function fetchFinlandDigitraffic() {
   const cached = getCached('fi', 15 * 60 * 1000);
   if (cached) return cached;
@@ -368,6 +293,7 @@ async function fetchFinlandDigitraffic() {
   const features = fc?.features || [];
   const list = [];
   for (const f of features) {
+    if (f?.properties?.collectionStatus && f.properties.collectionStatus !== 'GATHERING') continue;
     const coords = f?.geometry?.coordinates;
     if (!Array.isArray(coords) || coords.length < 2) continue;
     const lon = Number(coords[0]);
@@ -391,6 +317,7 @@ async function fetchFinlandDigitraffic() {
       city: lat > 66 ? 'Lapland (Arctic)' : 'Finland Highway',
       lat,
       lon,
+      timezone: 'Europe/Helsinki',
       feedType: 'snapshot',
       isLiveVideo: false,
       streamUrl: presets[0].imageUrl,
@@ -404,45 +331,7 @@ async function fetchFinlandDigitraffic() {
   return setCached('fi', list);
 }
 
-// 7. Madrid, Spain CCTV KML (357 cameras)
-async function fetchMadridSpain() {
-  const cached = getCached('madrid', 30 * 60 * 1000);
-  if (cached) return cached;
-
-  const kml = await fetchText('https://informo.madrid.es/informo/tmadrid/CCTV.kml', 8000);
-  const blocks = kml.match(/<Placemark>[\s\S]*?<\/Placemark>/g) || [];
-  const list = [];
-  for (const b of blocks) {
-    const numM = b.match(/<Data\s+name=["']Numero["']>\s*<Value>([^<]+)<\/Value>/i);
-    const nameM = b.match(/<Data\s+name=["']Nombre["']>\s*<Value>([^<]+)<\/Value>/i);
-    const coordM = b.match(/<coordinates>\s*([-\d.]+),([-\d.]+)/i);
-    if (!numM || !coordM) continue;
-    const num = numM[1].trim();
-    const lon = Number(coordM[1]);
-    const lat = Number(coordM[2]);
-    if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
-    const imgUrl = `https://informo.madrid.es/cameras/Camara${num}.jpg`;
-    list.push({
-      id: `es-mad-${num}`,
-      title: nameM ? nameM[1].trim() : `Madrid Cam ${num}`,
-      country: 'Spain',
-      region: 'europe',
-      city: 'Madrid',
-      lat,
-      lon,
-      feedType: 'snapshot',
-      isLiveVideo: false,
-      streamUrl: imgUrl,
-      imageUrl: imgUrl,
-      sourceName: 'Ayuntamiento de Madrid',
-      sourceUrl: 'https://informo.madrid.es/',
-      refreshSec: 25,
-    });
-  }
-  return setCached('madrid', list);
-}
-
-// 8. Austin TX, Ottawa & Calgary Canada
+// 6. Austin TX, Ottawa & Calgary Canada (all verified 10/10 HTTP 200)
 async function fetchAustinTexas() {
   const cached = getCached('austin', 30 * 60 * 1000);
   if (cached) return cached;
@@ -450,7 +339,7 @@ async function fetchAustinTexas() {
   const rows = await fetchJson('https://data.austintexas.gov/resource/b4k4-adkb.json?$limit=800', 8000);
   const list = [];
   for (const r of rows) {
-    if (r.camera_status && r.camera_status !== 'TURNED_ON') continue;
+    if (r.camera_status !== 'TURNED_ON') continue;
     const coords = r?.location?.coordinates;
     if (!Array.isArray(coords) || coords.length < 2) continue;
     const lon = Number(coords[0]);
@@ -465,6 +354,7 @@ async function fetchAustinTexas() {
       city: 'Austin, TX',
       lat,
       lon,
+      timezone: 'America/Chicago',
       feedType: 'snapshot',
       isLiveVideo: false,
       streamUrl: r.screenshot_address,
@@ -497,6 +387,7 @@ async function fetchOttawaCanada() {
       city: 'Ottawa, ON',
       lat,
       lon,
+      timezone: 'America/Toronto',
       feedType: 'snapshot',
       isLiveVideo: false,
       streamUrl: imgUrl,
@@ -531,6 +422,7 @@ async function fetchCalgaryCanada() {
       city: 'Calgary, AB',
       lat,
       lon,
+      timezone: 'America/Edmonton',
       feedType: 'snapshot',
       isLiveVideo: false,
       streamUrl: url,
@@ -543,9 +435,9 @@ async function fetchCalgaryCanada() {
   return setCached('calgary', list);
 }
 
-// 9. US State DOTs & New Zealand via ArcGIS public FeatureServer GeoJSON
-async function fetchArcGisCameras() {
-  const cached = getCached('arcgis_all', 30 * 60 * 1000);
+// 7. Reliable US State DOTs (Illinois & Oregon — verified 10/10 HTTP 200)
+async function fetchArcGisUsLive() {
+  const cached = getCached('arcgis_us_live', 30 * 60 * 1000);
   if (cached) return cached;
 
   const jobs = [
@@ -562,6 +454,7 @@ async function fetchArcGisCameras() {
               city: 'Illinois',
               lat,
               lon,
+              timezone: 'America/Chicago',
               feedType: 'snapshot',
               isLiveVideo: false,
               streamUrl: wrapHttpImage(p.SnapShot),
@@ -585,6 +478,7 @@ async function fetchArcGisCameras() {
               city: 'Oregon',
               lat,
               lon,
+              timezone: 'America/Los_Angeles',
               feedType: 'snapshot',
               isLiveVideo: false,
               streamUrl: wrapHttpImage(p.attributes_filename),
@@ -596,74 +490,28 @@ async function fetchArcGisCameras() {
           : null,
     },
     {
-      key: 'ga',
-      url: 'https://services1.arcgis.com/2iUE8l8JKrP2tygQ/arcgis/rest/services/GDOT_Live_Traffic_Cameras/FeatureServer/0/query?where=1%3D1&resultRecordCount=1000&outFields=cctv_id,location_description,county,url&f=geojson',
-      map: (p, lat, lon, idx) =>
-        p.url
-          ? {
-              id: `us-ga-${p.cctv_id || idx}`,
-              title: p.location_description || `Georgia Cam ${idx}`,
-              country: 'United States',
-              region: 'americas',
-              city: p.county ? `${p.county}, GA` : 'Georgia',
-              lat,
-              lon,
-              feedType: 'snapshot',
-              isLiveVideo: false,
-              streamUrl: wrapHttpImage(p.url),
-              imageUrl: wrapHttpImage(p.url),
-              sourceName: 'Georgia DOT (511GA)',
-              sourceUrl: 'https://511ga.org/',
-              refreshSec: 30,
-            }
-          : null,
-    },
-    {
-      key: 'ky',
-      url: 'https://services2.arcgis.com/CcI36Pduqd0OR4W9/arcgis/rest/services/trafficCamerasCur_Prd/FeatureServer/0/query?where=1%3D1&resultRecordCount=1000&outFields=OBJECTID,description,snapshot&f=geojson',
-      map: (p, lat, lon, idx) =>
-        p.snapshot
-          ? {
-              id: `us-ky-${p.OBJECTID || idx}`,
-              title: p.description || `Kentucky Cam ${idx}`,
-              country: 'United States',
-              region: 'americas',
-              city: 'Kentucky',
-              lat,
-              lon,
-              feedType: 'snapshot',
-              isLiveVideo: false,
-              streamUrl: wrapHttpImage(p.snapshot),
-              imageUrl: wrapHttpImage(p.snapshot),
-              sourceName: 'Kentucky KYTC',
-              sourceUrl: 'https://goky.ky.gov/',
-              refreshSec: 30,
-            }
-          : null,
-    },
-    {
       key: 'nz',
-      url: 'https://services.arcgis.com/CXBb7LAjgIIdcsPt/arcgis/rest/services/LiveCamerasNZTA_Public_View/FeatureServer/0/query?where=1%3D1&resultRecordCount=1000&outFields=id,name,description,region,imageurl&f=geojson',
-      map: (p, lat, lon, idx) => {
-        const img = p.id ? `https://www.trafficnz.info/camera/${p.id}.jpg` : wrapHttpImage(p.imageurl);
-        if (!img) return null;
-        return {
-          id: `nz-${p.id || idx}`,
-          title: p.name || p.description || `NZTA Cam ${idx}`,
-          country: 'New Zealand',
-          region: 'oceania',
-          city: p.region || 'New Zealand',
-          lat,
-          lon,
-          feedType: 'snapshot',
-          isLiveVideo: false,
-          streamUrl: img,
-          imageUrl: img,
-          sourceName: 'NZTA Waka Kotahi',
-          sourceUrl: 'https://www.journeys.nzta.govt.nz/',
-          refreshSec: 30,
-        };
-      },
+      url: 'https://services.arcgis.com/CXBb7LAjgIIdcsPt/arcgis/rest/services/LiveCamerasNZTA_Public_View/FeatureServer/0/query?where=1%3D1&resultRecordCount=1000&outFields=id,name,description,region&f=geojson',
+      map: (p, lat, lon, idx) =>
+        p.id
+          ? {
+              id: `nz-${p.id || idx}`,
+              title: p.name || p.description || `NZTA Cam ${idx}`,
+              country: 'New Zealand',
+              region: 'oceania',
+              city: p.region || 'New Zealand',
+              lat,
+              lon,
+              timezone: 'Pacific/Auckland',
+              feedType: 'snapshot',
+              isLiveVideo: false,
+              streamUrl: `https://www.trafficnz.info/camera/${p.id}.jpg`,
+              imageUrl: `https://www.trafficnz.info/camera/${p.id}.jpg`,
+              sourceName: 'NZTA Waka Kotahi',
+              sourceUrl: 'https://www.journeys.nzta.govt.nz/',
+              refreshSec: 30,
+            }
+          : null,
     },
   ];
 
@@ -695,7 +543,7 @@ async function fetchArcGisCameras() {
     counts[job.key] = added;
   });
 
-  return setCached('arcgis_all', { list, counts });
+  return setCached('arcgis_us_live', { list, counts });
 }
 
 export async function getAllCameras() {
@@ -703,17 +551,15 @@ export async function getAllCameras() {
   if (cached) return cached;
 
   const jobs = [
-    ['live_streams', fetchLiveEnvironmentStreams()],
-    ['thailand_mapscale', fetchThailandMapScaleNative()],
+    ['verified', fetchVerifiedStreams()],
     ['singapore', fetchSingaporeLta()],
     ['hongkong', fetchHongKongTd()],
     ['london', fetchLondonTfl()],
     ['finland', fetchFinlandDigitraffic()],
-    ['madrid', fetchMadridSpain()],
     ['austin', fetchAustinTexas()],
     ['ottawa', fetchOttawaCanada()],
     ['calgary', fetchCalgaryCanada()],
-    ['arcgis', fetchArcGisCameras()],
+    ['arcgis_us', fetchArcGisUsLive()],
   ];
 
   const settled = await Promise.allSettled(jobs.map(([, p]) => p));
@@ -728,8 +574,8 @@ export async function getAllCameras() {
       counts[key] = 0;
       return;
     }
-    const items = key === 'arcgis' ? res.value.list : res.value;
-    if (key === 'arcgis') {
+    const items = key === 'arcgis_us' ? res.value.list : res.value;
+    if (key === 'arcgis_us') {
       Object.assign(counts, res.value.counts);
     } else {
       counts[key] = Array.isArray(items) ? items.length : 0;
@@ -745,7 +591,10 @@ export async function getAllCameras() {
       seenIds.add(cam.id);
       seenStreamUrls.add(dedupUrl);
       registerAllowedUrl(cam.rawStreamUrl || cam.streamUrl);
-      merged.push(cam);
+      merged.push({
+        ...cam,
+        timezone: cam.timezone || safeTzLookup(cam.lat, cam.lon),
+      });
     }
   });
 

@@ -4,6 +4,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { getAllCameras, fetchSingaporeFreshImage, getAllowedMediaHosts } from './src/cameraSources.js';
+import { safeTzLookup, isDayInTimezone, metSymbolToWmo } from './src/tzHelper.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, 'public');
@@ -178,26 +179,61 @@ async function handlePlaceInfo(req, reqUrl, res) {
   const wikiLang = lang === 'th' ? 'th' : 'en';
   const wikiGeoUrl = `https://${wikiLang}.wikipedia.org/w/api.php?action=query&list=geosearch&gscoord=${lat}|${lon}&gsradius=10000&gslimit=3&format=json`;
 
-  const headers = { 'User-Agent': 'ArgosPersonalAtlas/1.0 (personal-world-viewer)' };
+  const headers = { 'User-Agent': 'ArgosPersonalAtlas/1.0 (github.com/StarlightZipX/argos-personal-atlas)' };
+  const exactTz = safeTzLookup(lat, lon);
 
   const [weatherRes, nomRes, commonsRes, wikiRes] = await Promise.allSettled([
-    fetch(weatherUrl, { signal: AbortSignal.timeout(5500), headers }).then((r) => r.json()),
+    fetch(weatherUrl, { signal: AbortSignal.timeout(5500), headers }).then(async (r) => {
+      if (!r.ok) throw new Error(`Open-Meteo HTTP ${r.status}`);
+      return r.json();
+    }),
     fetch(nomUrl, { signal: AbortSignal.timeout(5500), headers }).then((r) => r.json()),
     fetch(commonsUrl, { signal: AbortSignal.timeout(5500), headers }).then((r) => r.json()),
     fetch(wikiGeoUrl, { signal: AbortSignal.timeout(5500), headers }).then((r) => r.json()),
   ]);
 
   let weather = null;
-  let timezone = 'UTC';
+  let timezone = exactTz;
   if (weatherRes.status === 'fulfilled' && weatherRes.value?.current) {
     const w = weatherRes.value;
-    timezone = w.timezone || 'UTC';
+    timezone = w.timezone || exactTz;
     weather = {
       timezone,
       timezoneAbbr: w.timezone_abbreviation || '',
       elevation: w.elevation,
       ...w.current,
     };
+  } else {
+    // Fallback to MET Norway Locationforecast (free, no key, global coverage) if Open-Meteo rate-limits cloud IPs
+    try {
+      const metRes = await fetch(
+        `https://api.met.no/weatherapi/locationforecast/2.0/compact?lat=${lat.toFixed(4)}&lon=${lon.toFixed(4)}`,
+        { signal: AbortSignal.timeout(5500), headers }
+      );
+      if (metRes.ok) {
+        const met = await metRes.json();
+        const ts0 = met?.properties?.timeseries?.[0];
+        const inst = ts0?.data?.instant?.details;
+        const sym =
+          ts0?.data?.next_1_hours?.summary?.symbol_code ||
+          ts0?.data?.next_6_hours?.summary?.symbol_code ||
+          '';
+        if (inst) {
+          weather = {
+            timezone,
+            temperature_2m: inst.air_temperature,
+            apparent_temperature: inst.air_temperature,
+            relative_humidity_2m: inst.relative_humidity ?? 0,
+            cloud_cover: Math.round(inst.cloud_area_fraction ?? 0),
+            wind_speed_10m: inst.wind_speed != null ? Number((inst.wind_speed * 3.6).toFixed(1)) : 0,
+            weather_code: metSymbolToWmo(sym),
+            is_day: isDayInTimezone(timezone),
+          };
+        }
+      }
+    } catch {
+      // keep timezone accurate even if both weather providers are unreachable
+    }
   }
 
   let place = null;

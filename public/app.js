@@ -104,7 +104,7 @@ function applyLanguage() {
 }
 
 function getAllMergedCameras() {
-  return [...state.customCameras, ...state.cameras];
+  return [...state.customCameras, ...state.cameras].filter((c) => !c._dead);
 }
 
 function getFilteredCameras() {
@@ -462,6 +462,35 @@ function closeDrawer() {
   state.activeCam = null;
 }
 
+function getGmtOffsetLabel(timezone) {
+  try {
+    return (
+      new Intl.DateTimeFormat('en-US', {
+        timeZone: timezone || 'UTC',
+        timeZoneName: 'shortOffset',
+      })
+        .formatToParts(new Date())
+        .find((p) => p.type === 'timeZoneName')?.value || 'GMT'
+    );
+  } catch {
+    return 'GMT';
+  }
+}
+
+function isDayInTimezoneClient(timezone) {
+  try {
+    const parts = new Intl.DateTimeFormat('en-GB', {
+      timeZone: timezone || 'UTC',
+      hour: '2-digit',
+      hour12: false,
+    }).formatToParts(new Date());
+    const hr = Number(parts.find((p) => p.type === 'hour')?.value ?? 12);
+    return hr >= 6 && hr < 18;
+  } catch {
+    return true;
+  }
+}
+
 function formatLocalTime(timezone) {
   try {
     return new Intl.DateTimeFormat(state.lang === 'th' ? 'th-TH' : 'en-GB', {
@@ -480,17 +509,18 @@ function formatLocalTime(timezone) {
 function renderWeatherCard(container, info) {
   const w = info?.weather;
   const tz = info?.timezone || w?.timezone || 'UTC';
+  const offset = getGmtOffsetLabel(tz);
   const box = document.createElement('div');
   box.className = 'info-box';
 
-  const isDay = w?.is_day === 1;
+  const isDay = w?.is_day != null ? w.is_day === 1 : isDayInTimezoneClient(tz);
   const cond = w ? describeWeatherCode(w.weather_code, state.lang) : '-';
   const emoji = w ? weatherEmoji(w.weather_code, isDay) : '🌐';
 
   box.innerHTML = `
     <div class="time-banner">
       <div>
-        <div style="font-size:10.5px;color:var(--text-muted)">${escapeHtml(t('localTimeLabel'))} (${escapeHtml(tz)})</div>
+        <div style="font-size:10.5px;color:var(--text-muted)">${escapeHtml(t('localTimeLabel'))} (${escapeHtml(tz)} · ${escapeHtml(offset)})</div>
         <div id="livePlaceClock" class="local-clock-val">${escapeHtml(formatLocalTime(tz))}</div>
       </div>
       <span class="search-badge">${isDay ? `☀️ ${t('dayLabel')}` : `🌙 ${t('nightLabel')}`}</span>
@@ -523,7 +553,7 @@ function renderWeatherCard(container, info) {
 
 async function openCameraInspector(cam, options = {}) {
   if (!cam) return;
-  const { fly = true } = options;
+  const { fly = true, fallbackDepth = 0 } = options;
 
   if (state.activePlayer) {
     state.activePlayer.destroy();
@@ -559,12 +589,24 @@ async function openCameraInspector(cam, options = {}) {
 
   body.innerHTML = '';
 
-  // Player Host
+  // Player Host with auto-heal fallback if an upstream camera temporarily goes offline
   const playerHost = document.createElement('div');
   body.appendChild(playerHost);
   state.activePlayer = mountCameraPlayer(playerHost, cam, {
     lang: state.lang,
     fillFrame: state.fillFrame,
+    onStreamFailed: (failedCam) => {
+      failedCam._dead = true;
+      refreshCameraSource();
+      if (state.activeCam?.id === failedCam.id && fallbackDepth < 3) {
+        const replacement = getAllMergedCameras()
+          .filter((c) => !c._dead && c.id !== failedCam.id && c.isLiveVideo === failedCam.isLiveVideo)
+          .sort((a, b) => haversineKm(failedCam.lat, failedCam.lon, a.lat, a.lon) - haversineKm(failedCam.lat, failedCam.lon, b.lat, b.lon))[0];
+        if (replacement) {
+          openCameraInspector(replacement, { fly: false, fallbackDepth: fallbackDepth + 1 });
+        }
+      }
+    },
   });
 
   // Action Toolbar
@@ -683,9 +725,13 @@ async function openCameraInspector(cam, options = {}) {
 
   body.appendChild(toolbar);
 
-  // Placeholder for Live Weather & Time
+  // Render local country clock immediately from camera timezone before weather loads
   const weatherHost = document.createElement('div');
-  weatherHost.innerHTML = `<div class="info-box" style="font-size:12px;color:var(--text-muted)">${escapeHtml(t('loadingPlace'))}</div>`;
+  if (cam.timezone) {
+    renderWeatherCard(weatherHost, { timezone: cam.timezone, weather: null });
+  } else {
+    weatherHost.innerHTML = `<div class="info-box" style="font-size:12px;color:var(--text-muted)">${escapeHtml(t('loadingPlace'))}</div>`;
+  }
   body.appendChild(weatherHost);
 
   // Nearby cameras
@@ -719,16 +765,38 @@ async function openCameraInspector(cam, options = {}) {
 
   drawer.classList.add('open');
 
-  // Async fetch real-time local weather & timezone
+  // Async fetch real-time local weather & timezone (preserving exact cam.timezone)
   try {
     const res = await fetch(`/api/place-info?lat=${cam.lat}&lon=${cam.lon}&lang=${state.lang}`);
     if (res.ok && state.activeCam?.id === cam.id) {
       const info = await res.json();
+      if (!info.timezone || (info.timezone === 'UTC' && cam.timezone && cam.timezone !== 'UTC')) {
+        info.timezone = cam.timezone;
+      }
+      // Browser-direct Open-Meteo fallback if cloud IP had no weather
+      if (!info.weather) {
+        try {
+          const om = await (
+            await fetch(
+              `https://api.open-meteo.com/v1/forecast?latitude=${cam.lat}&longitude=${cam.lon}&current=temperature_2m,apparent_temperature,relative_humidity_2m,cloud_cover,weather_code,wind_speed_10m,is_day&timezone=auto`
+            )
+          ).json();
+          if (om?.current) {
+            info.weather = om.current;
+            if (om.timezone) info.timezone = om.timezone;
+          }
+        } catch {
+          // ignore
+        }
+      }
       weatherHost.innerHTML = '';
       renderWeatherCard(weatherHost, info);
     }
   } catch {
-    weatherHost.innerHTML = '';
+    if (cam.timezone) {
+      weatherHost.innerHTML = '';
+      renderWeatherCard(weatherHost, { timezone: cam.timezone, weather: null });
+    }
   }
 }
 
@@ -924,10 +992,9 @@ function renderMultiWall(preset = 'highlights') {
 
   const grid = document.createElement('div');
   grid.className = 'wall-grid';
-  for (const cam of chosen) {
-    const tile = document.createElement('div');
-    tile.className = 'wall-tile';
 
+  const mountWallTile = (tile, cam, retriesLeft = 3) => {
+    tile.innerHTML = '';
     const head = document.createElement('div');
     head.className = 'wall-tile-head';
     head.innerHTML = `<span>${cam.isLiveVideo ? '🔴' : '📸'} ${escapeHtml(cam.title)} <span style="color:var(--text-muted);font-weight:400">(${escapeHtml(cam.country)})</span></span>`;
@@ -945,9 +1012,34 @@ function renderMultiWall(preset = 'highlights') {
 
     const playerHost = document.createElement('div');
     tile.appendChild(playerHost);
-    const ctrl = mountCameraPlayer(playerHost, cam, { lang: state.lang, compact: true, fillFrame: true });
-    state.wallPlayers.push(ctrl);
+    const ctrl = mountCameraPlayer(playerHost, cam, {
+      lang: state.lang,
+      compact: true,
+      fillFrame: true,
+      onStreamFailed: (failedCam) => {
+        failedCam._dead = true;
+        refreshCameraSource();
+        if (retriesLeft <= 0) return;
+        const pool = getAllMergedCameras().filter(
+          (c) => !c._dead && c.id !== failedCam.id && (c.country === failedCam.country || c.isLiveVideo === failedCam.isLiveVideo)
+        );
+        if (pool.length > 0) {
+          const nextCam = pool[Math.floor(Math.random() * Math.min(pool.length, 30))];
+          const idx = state.wallPlayers.indexOf(ctrl);
+          ctrl.destroy();
+          const newCtrl = mountWallTile(tile, nextCam, retriesLeft - 1);
+          if (idx !== -1) state.wallPlayers[idx] = newCtrl;
+        }
+      },
+    });
+    return ctrl;
+  };
 
+  for (const cam of chosen) {
+    const tile = document.createElement('div');
+    tile.className = 'wall-tile';
+    const ctrl = mountWallTile(tile, cam);
+    state.wallPlayers.push(ctrl);
     grid.appendChild(tile);
   }
   wallBody.appendChild(grid);

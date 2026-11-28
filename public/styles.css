@@ -486,21 +486,31 @@ body::before {
 .player-overlay-bottom {
   position: absolute;
   left: 8px;
+  right: 8px;
   bottom: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
   pointer-events: none;
   z-index: 4;
 }
 
-.proto-stamp {
+.proto-stamp,
+.tz-stamp {
   font-family: var(--font-mono);
   font-size: 9.5px;
   letter-spacing: 0.05em;
   padding: 2px 7px;
   border-radius: 5px;
-  background: rgba(5, 10, 14, 0.72);
-  border: 1px solid rgba(0, 229, 255, 0.2);
+  background: rgba(5, 10, 14, 0.78);
+  border: 1px solid rgba(0, 229, 255, 0.24);
   color: var(--text-muted);
   backdrop-filter: blur(4px);
+}
+
+.tz-stamp {
+  color: var(--cyan);
 }
 
 .feed-badge {

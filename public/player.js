@@ -1,8 +1,31 @@
 import { I18N } from './i18n.js';
 
+function formatCamClock(timezone) {
+  const tz = timezone || 'UTC';
+  try {
+    const now = new Date();
+    const timeStr = new Intl.DateTimeFormat('en-GB', {
+      timeZone: tz,
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    }).format(now);
+    const offsetPart = new Intl.DateTimeFormat('en-US', {
+      timeZone: tz,
+      timeZoneName: 'shortOffset',
+    })
+      .formatToParts(now)
+      .find((p) => p.type === 'timeZoneName')?.value;
+    return `🕒 ${timeStr} · ${offsetPart || tz}`;
+  } catch {
+    return `🕒 ${new Date().toISOString().slice(11, 19)} UTC`;
+  }
+}
+
 /**
  * Mounts a 100% native real-time CCTV/stream feed (hls | mp4 | mjpeg | snapshot) into `container`.
- * Zero YouTube dependencies. Supports automatic CORS proxy fallback for HLS streams.
+ * Zero YouTube dependencies. Includes live country clock, HLS recovery, and auto-heal callback.
  */
 export function mountCameraPlayer(container, cam, options = {}) {
   const {
@@ -10,14 +33,17 @@ export function mountCameraPlayer(container, cam, options = {}) {
     fillFrame = false,
     compact = false,
     autoplay = true,
+    onStreamFailed = null,
   } = options;
   const t = I18N[lang] || I18N.th;
 
   let hlsInstance = null;
   let refreshTimer = null;
   let countdownTimer = null;
+  let clockTimer = null;
   let activePresetIdx = 0;
   let destroyed = false;
+  let failureReported = false;
 
   container.innerHTML = '';
 
@@ -52,11 +78,22 @@ export function mountCameraPlayer(container, cam, options = {}) {
   overlayTop.appendChild(countdownEl);
   shell.appendChild(overlayTop);
 
-  // Argos Tactical CCTV HUD Stamp (bottom-left)
+  // Bottom Tactical Stamp: Protocol/Agency (left) + Live Country Local Time (right)
   const overlayBottom = document.createElement('div');
   overlayBottom.className = 'player-overlay-bottom';
-  overlayBottom.innerHTML = `<span class="proto-stamp">${cam.feedType.toUpperCase()} · ${cam.sourceName || 'PUBLIC CCTV'}</span>`;
+  const protoSpan = document.createElement('span');
+  protoSpan.className = 'proto-stamp';
+  protoSpan.textContent = `${cam.feedType.toUpperCase()} · ${cam.sourceName || 'PUBLIC CCTV'}`;
+  const tzSpan = document.createElement('span');
+  tzSpan.className = 'tz-stamp';
+  tzSpan.textContent = formatCamClock(cam.timezone);
+  overlayBottom.appendChild(protoSpan);
+  overlayBottom.appendChild(tzSpan);
   shell.appendChild(overlayBottom);
+
+  clockTimer = setInterval(() => {
+    if (!destroyed) tzSpan.textContent = formatCamClock(cam.timezone);
+  }, 1000);
 
   if (!compact && Array.isArray(cam.presets) && cam.presets.length > 1) {
     const presetStrip = document.createElement('div');
@@ -99,14 +136,25 @@ export function mountCameraPlayer(container, cam, options = {}) {
     shell.appendChild(err);
   }
 
+  function reportFailure(reason) {
+    if (destroyed || failureReported) return;
+    failureReported = true;
+    if (typeof onStreamFailed === 'function') {
+      onStreamFailed(cam, reason);
+    } else {
+      showError(t.fallbackNote);
+    }
+  }
+
   let imgEl = null;
   let secondsLeft = cam.refreshSec || 25;
+  let imgRetried = false;
 
   async function refreshSnapshot() {
     if (destroyed || !imgEl) return;
     const baseUrl = cam.presets?.[activePresetIdx]?.imageUrl || cam.streamUrl || cam.imageUrl;
     if (!baseUrl) {
-      showError(t.fallbackNote);
+      reportFailure('missing-url');
       return;
     }
     let nextUrl = baseUrl;
@@ -136,10 +184,11 @@ export function mountCameraPlayer(container, cam, options = {}) {
 
     if (window.Hls && window.Hls.isSupported()) {
       let triedProxy = srcUrl.startsWith('/api/proxy-hls');
+      let mediaRecoverCount = 0;
       hlsInstance = new window.Hls({
         enableWorker: true,
         lowLatencyMode: true,
-        manifestLoadingTimeOut: 10000,
+        manifestLoadingTimeOut: 9000,
       });
       hlsInstance.loadSource(srcUrl);
       hlsInstance.attachMedia(video);
@@ -147,7 +196,12 @@ export function mountCameraPlayer(container, cam, options = {}) {
         if (autoplay) video.play().catch(() => {});
       });
       hlsInstance.on(window.Hls.Events.ERROR, (_, data) => {
-        if (!data?.fatal) return;
+        if (!data?.fatal || destroyed) return;
+        if (data.type === window.Hls.ErrorTypes.MEDIA_ERROR && mediaRecoverCount < 1) {
+          mediaRecoverCount++;
+          hlsInstance.recoverMediaError();
+          return;
+        }
         const rawUrl = cam.rawStreamUrl || cam.streamUrl;
         if (allowProxyFallback && !triedProxy && rawUrl && !rawUrl.startsWith('/api/proxy-hls')) {
           triedProxy = true;
@@ -155,10 +209,15 @@ export function mountCameraPlayer(container, cam, options = {}) {
           startHlsPlayback(video, proxied, false);
           return;
         }
+        reportFailure('hls-fatal');
         showError(t.fallbackNote);
       });
     } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
       video.src = srcUrl;
+      video.addEventListener('error', () => {
+        reportFailure('native-hls-error');
+        showError(t.fallbackNote);
+      });
     } else {
       showError(t.fallbackNote);
     }
@@ -193,11 +252,11 @@ export function mountCameraPlayer(container, cam, options = {}) {
         shell.appendChild(imgEl);
         refreshSnapshot();
       } else {
+        reportFailure('mp4-error');
         showError(t.fallbackNote);
       }
     });
     shell.appendChild(video);
-    // Re-pull fresh TfL/Autobahn MP4 clip every 60s so traffic stays live
     refreshTimer = setInterval(() => {
       if (!destroyed && document.visibilityState === 'visible') loadMp4();
     }, 60000);
@@ -206,16 +265,34 @@ export function mountCameraPlayer(container, cam, options = {}) {
     imgEl.alt = cam.title;
     imgEl.src = cam.streamUrl;
     imgEl.addEventListener('error', () => {
-      showError(t.fallbackNote);
+      if (!imgRetried) {
+        imgRetried = true;
+        const sep = cam.streamUrl.includes('?') ? '&' : '?';
+        imgEl.src = `${cam.streamUrl}${sep}_t=${Date.now()}`;
+      } else {
+        reportFailure('mjpeg-error');
+        showError(t.fallbackNote);
+      }
     });
     shell.appendChild(imgEl);
   } else {
     imgEl = document.createElement('img');
     imgEl.alt = cam.title;
     imgEl.addEventListener('error', () => {
-      showError(t.fallbackNote);
+      if (!imgRetried) {
+        imgRetried = true;
+        refreshSnapshot();
+      } else {
+        reportFailure('snapshot-error');
+        showError(t.fallbackNote);
+      }
     });
     imgEl.addEventListener('load', () => {
+      // Detect tiny "camera unavailable" placeholder icons (e.g. <= 180x140)
+      if (imgEl.naturalWidth > 0 && imgEl.naturalWidth <= 180 && imgEl.naturalHeight <= 140) {
+        reportFailure('placeholder-icon');
+        return;
+      }
       const old = shell.querySelector('.player-error');
       if (old) old.remove();
     });
@@ -239,6 +316,7 @@ export function mountCameraPlayer(container, cam, options = {}) {
       destroyed = true;
       if (refreshTimer) clearInterval(refreshTimer);
       if (countdownTimer) clearInterval(countdownTimer);
+      if (clockTimer) clearInterval(clockTimer);
       if (hlsInstance) {
         hlsInstance.destroy();
         hlsInstance = null;
